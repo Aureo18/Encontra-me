@@ -1,0 +1,174 @@
+# ==============================================================================
+# ARQUIVO: app.py
+# DESCRIÇÃO: Aplicação principal do Flask com base de dados e área de admin.
+# ==============================================================================
+import os
+from datetime import datetime
+from functools import wraps
+
+from flask import Flask, render_template, request, redirect, url_for, flash
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# --- CONFIGURAÇÃO DA APLICAÇÃO ---
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'uma-chave-secreta-padrao-muito-forte')
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL', 'sqlite:///database.db')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = 'static/uploads'
+
+if not os.path.exists(app.config['UPLOAD_FOLDER']):
+    os.makedirs(app.config['UPLOAD_FOLDER'])
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = 'login'
+login_manager.login_message = "Por favor, faça login para aceder a esta página."
+login_manager.login_message_category = "info"
+
+# --- DECORADOR PARA CONTROLO DE ACESSO ---
+def authority_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not current_user.is_authenticated or current_user.role != 'authority':
+            flash('Acesso restrito a autoridades.', 'danger')
+            return redirect(url_for('dashboard'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+# --- MODELOS DO BANCO DE DADOS ---
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(100), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(128), nullable=False)
+    role = db.Column(db.String(20), nullable=False, default='user') # 'user' ou 'authority'
+    reported_cases = db.relationship('MissingPerson', backref='reporter', lazy='dynamic')
+    def set_password(self, password): self.password_hash = generate_password_hash(password)
+    def check_password(self, password): return check_password_hash(self.password_hash, password)
+
+class MissingPerson(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    full_name = db.Column(db.String(150), nullable=False)
+    age = db.Column(db.Integer, nullable=False)
+    gender = db.Column(db.String(50))
+    description = db.Column(db.Text, nullable=False)
+    last_seen_location = db.Column(db.String(200), nullable=False)
+    date_missing = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    photo_filename = db.Column(db.String(100), nullable=True)
+    status = db.Column(db.String(50), default='Desaparecido') # 'Desaparecido' ou 'Encontrado'
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+# --- ROTAS PRINCIPAIS ---
+@app.route('/')
+def index():
+    active_cases_count = MissingPerson.query.filter_by(status='Desaparecido').count()
+    found_cases_count = MissingPerson.query.filter_by(status='Encontrado').count()
+    return render_template('index.html', active_cases=active_cases_count, found_cases=found_cases_count)
+
+@app.route('/dashboard')
+def dashboard():
+    cases = MissingPerson.query.filter_by(status='Desaparecido').order_by(MissingPerson.date_missing.desc()).all()
+    return render_template('dashboard.html', cases=cases)
+
+# --- ROTAS DE AUTENTICAÇÃO E UTILIZADOR ---
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if current_user.is_authenticated:
+        return redirect(url_for('dashboard'))
+    if request.method == 'POST':
+        user = User.query.filter_by(email=request.form.get('email')).first()
+        if user and user.check_password(request.form.get('password')):
+            login_user(user, remember=True)
+            if user.role == 'authority':
+                return redirect(url_for('admin_dashboard'))
+            return redirect(url_for('dashboard'))
+        else:
+            flash('Login sem sucesso. Verifique o email e a senha.', 'danger')
+    return render_template('login.html')
+
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    return redirect(url_for('index'))
+
+# --- ROTAS DE CASOS ---
+@app.route('/report', methods=['GET', 'POST'])
+@login_required
+def report_case():
+    if request.method == 'POST':
+        new_case = MissingPerson(
+            full_name=request.form.get('full_name'),
+            age=int(request.form.get('age')),
+            gender=request.form.get('gender'),
+            description=request.form.get('description'),
+            last_seen_location=request.form.get('last_seen_location'),
+            user_id=current_user.id
+        )
+        photo = request.files.get('photo')
+        if photo and photo.filename != '':
+            filename = secure_filename(photo.filename)
+            unique_filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{filename}"
+            photo.save(os.path.join(app.config['UPLOAD_FOLDER'], unique_filename))
+            new_case.photo_filename = unique_filename
+        db.session.add(new_case)
+        db.session.commit()
+        flash('Novo caso reportado com sucesso.', 'success')
+        return redirect(url_for('dashboard'))
+    return render_template('report_case.html')
+
+# --- ROTAS DE ADMINISTRAÇÃO ---
+@app.route('/admin')
+@login_required
+@authority_required
+def admin_dashboard():
+    all_cases = MissingPerson.query.order_by(MissingPerson.date_missing.desc()).all()
+    return render_template('admin_dashboard.html', cases=all_cases)
+
+@app.route('/admin/case/<int:case_id>/edit', methods=['GET', 'POST'])
+@login_required
+@authority_required
+def edit_case(case_id):
+    case = MissingPerson.query.get_or_404(case_id)
+    if request.method == 'POST':
+        case.full_name = request.form.get('full_name')
+        case.age = int(request.form.get('age'))
+        case.description = request.form.get('description')
+        case.status = request.form.get('status')
+        db.session.commit()
+        flash(f'Caso de {case.full_name} atualizado com sucesso.', 'success')
+        return redirect(url_for('admin_dashboard'))
+    return render_template('edit_case.html', case=case)
+
+@app.route('/admin/case/<int:case_id>/delete', methods=['POST'])
+@login_required
+@authority_required
+def delete_case(case_id):
+    case = MissingPerson.query.get_or_404(case_id)
+    db.session.delete(case)
+    db.session.commit()
+    flash(f'Caso de {case.full_name} foi apagado.', 'success')
+    return redirect(url_for('admin_dashboard'))
+
+# --- INICIALIZAÇÃO ---
+if __name__ == '__main__':
+    with app.app_context():
+        db.create_all()
+        # Cria um utilizador 'admin' se não existir
+        if not User.query.filter_by(email='admin@encontre.me').first():
+            admin_user = User(username='admin', email='admin@encontre.me', role='authority')
+            admin_user.set_password('admin123')
+            db.session.add(admin_user)
+            db.session.commit()
+            print("Utilizador 'admin' (admin@encontre.me / admin123) criado.")
+    app.run(debug=True)
